@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Trạng thái & kết quả sinh ra khi chạy lab (ID tài nguyên, index, output)
+labs/**/.state.json
+labs/**/out/
+labs/**/.aws-sam/
+labs/**/.bedrock_agentcore.yaml
