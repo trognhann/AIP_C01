@@ -1,0 +1,273 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Lab 11 (aipc01) - API GenAI serverless: HTTP API -> Lambda -> Bedrock Converse.
+  Model ID va tham so suy luan nam trong AWS AppConfig, doi model khong can deploy lai code.
+
+Parameters:
+  ModelId:
+    Type: String
+    Default: us.amazon.nova-lite-v1:0
+    Description: Model ID / inference profile ID ban dau (deploy.py truyen gia tri tu labs/common/config.py).
+  AllowedModelPattern:
+    Type: String
+    Default: amazon.nova-*
+    Description: >-
+      Mau ten model ma IAM role cua Lambda duoc phep goi (least privilege).
+      Doi sang model ngoai mau nay se bi AccessDeniedException.
+
+Resources:
+  # ---------- AWS AppConfig: cau hinh model nam ngoai code ----------
+  AppConfigApp:
+    Type: AWS::AppConfig::Application
+    Properties:
+      Name: aipc01-genai-api
+      Description: Lab 11 - cau hinh model cho API GenAI
+      Tags:
+        - Key: Project
+          Value: aipc01-labs
+
+  AppConfigEnv:
+    Type: AWS::AppConfig::Environment
+    Properties:
+      ApplicationId: !Ref AppConfigApp
+      Name: dev
+      Tags:
+        - Key: Project
+          Value: aipc01-labs
+
+  ModelConfigProfile:
+    Type: AWS::AppConfig::ConfigurationProfile
+    Properties:
+      ApplicationId: !Ref AppConfigApp
+      Name: model-config
+      LocationUri: hosted
+      Type: AWS.Freeform
+      # Validator: AppConfig tu choi cau hinh sai schema truoc khi no den Lambda.
+      Validators:
+        - Type: JSON_SCHEMA
+          Content: >-
+            {"$schema": "http://json-schema.org/draft-04/schema#",
+             "type": "object",
+             "required": ["modelId", "temperature", "maxTokens", "systemPrompt"],
+             "additionalProperties": false,
+             "properties": {
+               "modelId": {"type": "string", "minLength": 3},
+               "temperature": {"type": "number", "minimum": 0, "maximum": 1},
+               "maxTokens": {"type": "integer", "minimum": 1, "maximum": 2000},
+               "systemPrompt": {"type": "string", "minLength": 1}}}
+      Tags:
+        - Key: Project
+          Value: aipc01-labs
+
+  InitialModelConfig:
+    Type: AWS::AppConfig::HostedConfigurationVersion
+    Properties:
+      ApplicationId: !Ref AppConfigApp
+      ConfigurationProfileId: !Ref ModelConfigProfile
+      ContentType: application/json
+      Description: Cau hinh ban dau (tao boi CloudFormation)
+      Content: !Sub |
+        {"modelId": "${ModelId}",
+         "temperature": 0.2,
+         "maxTokens": 400,
+         "systemPrompt": "You are AnyCompany's internal assistant. Answer concisely in the user's language. If you are not sure, say so."}
+
+  # Chien luoc deploy tuc thi (khong bake) de lab chay nhanh.
+  # Production nen dung canary/linear + CloudWatch alarm de tu rollback.
+  InstantStrategy:
+    Type: AWS::AppConfig::DeploymentStrategy
+    Properties:
+      Name: aipc01-instant
+      DeploymentDurationInMinutes: 0
+      FinalBakeTimeInMinutes: 0
+      GrowthFactor: 100
+      GrowthType: LINEAR
+      ReplicateTo: NONE
+      Tags:
+        - Key: Project
+          Value: aipc01-labs
+
+  InitialDeployment:
+    Type: AWS::AppConfig::Deployment
+    Properties:
+      ApplicationId: !Ref AppConfigApp
+      EnvironmentId: !Ref AppConfigEnv
+      ConfigurationProfileId: !Ref ModelConfigProfile
+      ConfigurationVersion: !GetAtt InitialModelConfig.VersionNumber
+      DeploymentStrategyId: !Ref InstantStrategy
+      Description: Deploy cau hinh ban dau
+      Tags:
+        - Key: Project
+          Value: aipc01-labs
+
+  # ---------- Lambda ----------
+  FunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aipc01/genai-api
+      RetentionInDays: 7
+      Tags:
+        - Key: Project
+          Value: aipc01-labs
+
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: invoke-allowed-models
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: InvokeOnlyAllowedModels
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  # Cross-Region inference profile can quyen tren CA profile va foundation model o cac Region dich.
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/${AllowedModelPattern}
+                  - !Sub arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*${AllowedModelPattern}
+              - Sid: ReadModelConfig
+                Effect: Allow
+                Action:
+                  - appconfig:StartConfigurationSession
+                  - appconfig:GetLatestConfiguration
+                Resource: !Sub arn:${AWS::Partition}:appconfig:${AWS::Region}:${AWS::AccountId}:application/${AppConfigApp}/environment/${AppConfigEnv}/configuration/${ModelConfigProfile}
+      Tags:
+        - Key: Project
+          Value: aipc01-labs
+
+  ChatFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: aipc01-genai-api-fn
+      Description: Lab 11 - goi Bedrock Converse voi model doc tu AppConfig
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt FunctionRole.Arn
+      # HTTP API chi cho integration toi da 30 giay -> Lambda phai tra loi truoc do.
+      Timeout: 29
+      MemorySize: 256
+      LoggingConfig:
+        LogGroup: !Ref FunctionLogGroup
+      Environment:
+        Variables:
+          APPCONFIG_APP: !Ref AppConfigApp
+          APPCONFIG_ENV: !Ref AppConfigEnv
+          APPCONFIG_PROFILE: !Ref ModelConfigProfile
+      Tags:
+        - Key: Project
+          Value: aipc01-labs
+      Code:
+        ZipFile: |
+          import base64, json, os, time
+          import boto3
+          from botocore.config import Config
+          from botocore.exceptions import ClientError
+
+          APPCFG = boto3.client("appconfigdata")
+          # Retry "adaptive": tu exponential backoff khi bi ThrottlingException
+          BEDROCK = boto3.client("bedrock-runtime", config=Config(retries={"max_attempts": 4, "mode": "adaptive"}))
+          POLL = 15  # giay; AppConfig khong cho poll nhanh hon 15s
+          _s = {"token": None, "cfg": {}, "at": 0.0}
+
+
+          def load_config():
+              # Cache cau hinh trong bo nho; chi hoi AppConfig toi da moi POLL giay
+              if _s["cfg"] and time.time() - _s["at"] < POLL:
+                  return _s["cfg"]
+              if _s["token"] is None:
+                  _s["token"] = APPCFG.start_configuration_session(
+                      ApplicationIdentifier=os.environ["APPCONFIG_APP"],
+                      EnvironmentIdentifier=os.environ["APPCONFIG_ENV"],
+                      ConfigurationProfileIdentifier=os.environ["APPCONFIG_PROFILE"],
+                      RequiredMinimumPollIntervalInSeconds=POLL,
+                  )["InitialConfigurationToken"]
+              r = APPCFG.get_latest_configuration(ConfigurationToken=_s["token"])
+              _s["token"] = r["NextPollConfigurationToken"]
+              raw = r["Configuration"].read()
+              if raw:  # rong = cau hinh khong doi so voi lan truoc
+                  _s["cfg"] = json.loads(raw)
+              _s["at"] = time.time()
+              return _s["cfg"]
+
+
+          def reply(code, body):
+              return {"statusCode": code, "headers": {"content-type": "application/json"},
+                      "body": json.dumps(body, ensure_ascii=False)}
+
+
+          def handler(event, context):
+              raw = event.get("body") or "{}"
+              if event.get("isBase64Encoded"):
+                  raw = base64.b64decode(raw).decode()
+              try:
+                  q = str(json.loads(raw).get("question", "")).strip()
+              except (ValueError, AttributeError):
+                  return reply(400, {"error": "Body phai la JSON"})
+              if not 0 < len(q) <= 2000:  # validate request truoc khi ton tien goi model
+                  return reply(400, {"error": "Truong 'question' phai dai 1-2000 ky tu"})
+              cfg = load_config()
+              t0 = time.time()
+              try:
+                  r = BEDROCK.converse(
+                      modelId=cfg["modelId"],
+                      system=[{"text": cfg["systemPrompt"]}],
+                      messages=[{"role": "user", "content": [{"text": q}]}],
+                      inferenceConfig={"maxTokens": cfg["maxTokens"], "temperature": cfg["temperature"]},
+                  )
+              except ClientError as e:
+                  code = e.response["Error"]["Code"]
+                  print(json.dumps({"error": code, "modelId": cfg["modelId"]}))
+                  return reply(429 if code == "ThrottlingException" else 502, {"error": code, "modelId": cfg["modelId"]})
+              text = "".join(b.get("text", "") for b in r["output"]["message"]["content"])
+              out = {"answer": text, "modelId": cfg["modelId"], "usage": r["usage"],
+                     "latencyMs": int((time.time() - t0) * 1000)}
+              # Log co cau truc -> truy van bang CloudWatch Logs Insights
+              print(json.dumps({k: out[k] for k in ("modelId", "usage", "latencyMs")}))
+              return reply(200, out)
+
+  # ---------- HTTP API (quick create: route $default + stage $default) ----------
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: aipc01-genai-api
+      ProtocolType: HTTP
+      Target: !GetAtt ChatFunction.Arn
+      Tags:
+        Project: aipc01-labs
+
+  ApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ChatFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*
+
+Outputs:
+  ApiUrl:
+    Value: !GetAtt HttpApi.ApiEndpoint
+  AppId:
+    Value: !Ref AppConfigApp
+  EnvId:
+    Value: !Ref AppConfigEnv
+  ProfileId:
+    Value: !Ref ModelConfigProfile
+  StrategyId:
+    Value: !Ref InstantStrategy
+  InitialVersion:
+    Value: !GetAtt InitialModelConfig.VersionNumber
+  FunctionName:
+    Value: !Ref ChatFunction
+  LogGroupName:
+    Value: !Ref FunctionLogGroup

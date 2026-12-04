@@ -1,0 +1,279 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Lab 12 (aipc01) - Step Functions prompt chaining voi Amazon Bedrock:
+  Outline -> Draft -> Critique -> (Revise) voi Retry + Catch sang fallback model va graceful degradation.
+
+Parameters:
+  PrimaryModelId:
+    Type: String
+    Default: amazon.nova-lite-v1:0
+    Description: Foundation model ID (goi on-demand trong Region cua stack). deploy.py lay tu labs/common/config.py.
+  FallbackModelId:
+    Type: String
+    Default: amazon.nova-micro-v1:0
+    Description: Model du phong khi model chinh loi lien tuc.
+
+Resources:
+  StateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: invoke-chain-models
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: InvokeOnlyChainModels
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${PrimaryModelId}
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${FallbackModelId}
+              - Sid: XRayTracing
+                Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                  - xray:GetSamplingRules
+                  - xray:GetSamplingTargets
+                Resource: "*"
+      Tags:
+        - Key: Project
+          Value: aipc01-labs
+
+  PromptChain:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: aipc01-prompt-chain
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt StateMachineRole.Arn
+      TracingConfiguration:
+        Enabled: true
+      Tags:
+        - Key: Project
+          Value: aipc01-labs
+      DefinitionSubstitutions:
+        PrimaryModelArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${PrimaryModelId}
+        FallbackModelArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${FallbackModelId}
+        # Model khong ton tai: dung de gia lap su co cua model chinh (input simulatePrimaryOutage=true)
+        BrokenModelArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/aipc01-simulated-outage
+      Definition:
+        Comment: Prompt chaining Outline -> Draft -> Critique -> Revise, co fallback model va gioi han so vong sua.
+        QueryLanguage: JSONata
+        StartAt: Init
+        States:
+          Init:
+            Type: Pass
+            Assign:
+              topic: "{% $states.input.topic %}"
+              audience: "{% $exists($states.input.audience) ? $states.input.audience : 'new employees' %}"
+              primary: "{% $states.input.simulatePrimaryOutage = true ? '${BrokenModelArn}' : '${PrimaryModelArn}' %}"
+              fallback: "${FallbackModelArn}"
+              revisions: 0
+              usedFallback: false
+              critique: SKIPPED
+            Next: Outline
+
+          # ---------- Buoc 1: dan y ----------
+          Outline:
+            Type: Task
+            Resource: arn:aws:states:::bedrock:invokeModel
+            TimeoutSeconds: 60
+            Arguments:
+              ModelId: "{% $primary %}"
+              Body:
+                schemaVersion: messages-v1
+                messages:
+                  - role: user
+                    content:
+                      - text: "{% 'Write a 4-bullet outline for a short internal blog post about: ' & $topic & '. Audience: ' & $audience & '. Return only the bullets.' %}"
+                inferenceConfig:
+                  maxTokens: 300
+                  temperature: 0.3
+            Assign:
+              outline: "{% $states.result.Body.output.message.content[0].text %}"
+            Retry:
+              - ErrorEquals: [States.ALL]
+                IntervalSeconds: 2
+                BackoffRate: 2
+                MaxAttempts: 2
+                JitterStrategy: FULL
+            Catch:
+              - ErrorEquals: [States.ALL]
+                Next: OutlineFallback
+            Next: Draft
+
+          OutlineFallback:
+            Type: Task
+            Resource: arn:aws:states:::bedrock:invokeModel
+            TimeoutSeconds: 60
+            Arguments:
+              ModelId: "{% $fallback %}"
+              Body:
+                schemaVersion: messages-v1
+                messages:
+                  - role: user
+                    content:
+                      - text: "{% 'Write a 4-bullet outline for a short internal blog post about: ' & $topic & '. Audience: ' & $audience & '. Return only the bullets.' %}"
+                inferenceConfig:
+                  maxTokens: 300
+                  temperature: 0.3
+            Assign:
+              outline: "{% $states.result.Body.output.message.content[0].text %}"
+              usedFallback: true
+            Catch:
+              - ErrorEquals: [States.ALL]
+                Next: AllModelsUnavailable
+            Next: Draft
+
+          # ---------- Buoc 2: viet nhap ----------
+          Draft:
+            Type: Task
+            Resource: arn:aws:states:::bedrock:invokeModel
+            TimeoutSeconds: 60
+            Arguments:
+              ModelId: "{% $primary %}"
+              Body:
+                schemaVersion: messages-v1
+                messages:
+                  - role: user
+                    content:
+                      - text: "{% 'Write a blog post of at most 200 words for ' & $audience & ' that follows this outline exactly:\n' & $outline %}"
+                inferenceConfig:
+                  maxTokens: 600
+                  temperature: 0.5
+            Assign:
+              draft: "{% $states.result.Body.output.message.content[0].text %}"
+            Retry:
+              - ErrorEquals: [States.ALL]
+                IntervalSeconds: 2
+                BackoffRate: 2
+                MaxAttempts: 2
+                JitterStrategy: FULL
+            Catch:
+              - ErrorEquals: [States.ALL]
+                Next: DraftFallback
+            Next: Critique
+
+          DraftFallback:
+            Type: Task
+            Resource: arn:aws:states:::bedrock:invokeModel
+            TimeoutSeconds: 60
+            Arguments:
+              ModelId: "{% $fallback %}"
+              Body:
+                schemaVersion: messages-v1
+                messages:
+                  - role: user
+                    content:
+                      - text: "{% 'Write a blog post of at most 200 words for ' & $audience & ' that follows this outline exactly:\n' & $outline %}"
+                inferenceConfig:
+                  maxTokens: 600
+                  temperature: 0.5
+            Assign:
+              draft: "{% $states.result.Body.output.message.content[0].text %}"
+              usedFallback: true
+            Catch:
+              - ErrorEquals: [States.ALL]
+                Next: AllModelsUnavailable
+            Next: Critique
+
+          # ---------- Buoc 3: tu phe binh (self-critique) ----------
+          Critique:
+            Type: Task
+            Resource: arn:aws:states:::bedrock:invokeModel
+            TimeoutSeconds: 60
+            Arguments:
+              ModelId: "{% $primary %}"
+              Body:
+                schemaVersion: messages-v1
+                messages:
+                  - role: user
+                    content:
+                      - text: "{% 'You are a strict editor. Outline:\n' & $outline & '\n\nDraft:\n' & $draft & '\n\nIf the draft follows the outline, is clear, and has at most 200 words, reply with exactly APPROVED. Otherwise reply with REVISE: followed by one sentence of feedback.' %}"
+                inferenceConfig:
+                  maxTokens: 120
+                  temperature: 0
+            Assign:
+              critique: "{% $states.result.Body.output.message.content[0].text %}"
+            Retry:
+              - ErrorEquals: [States.ALL]
+                IntervalSeconds: 2
+                BackoffRate: 2
+                MaxAttempts: 2
+                JitterStrategy: FULL
+            # Graceful degradation: review loi thi van tra ve ban nhap (critique giu gia tri SKIPPED)
+            Catch:
+              - ErrorEquals: [States.ALL]
+                Next: Done
+            Next: Decide
+
+          Decide:
+            Type: Choice
+            Choices:
+              - Condition: "{% $contains($critique, 'APPROVED') %}"
+                Next: Done
+              # Stopping criteria: toi da 1 vong sua de chan vong lap vo han va chi phi
+              - Condition: "{% $revisions >= 1 %}"
+                Next: Done
+            Default: Revise
+
+          # ---------- Buoc 4: sua theo nhan xet ----------
+          Revise:
+            Type: Task
+            Resource: arn:aws:states:::bedrock:invokeModel
+            TimeoutSeconds: 60
+            Arguments:
+              ModelId: "{% $primary %}"
+              Body:
+                schemaVersion: messages-v1
+                messages:
+                  - role: user
+                    content:
+                      - text: "{% 'Rewrite this blog post (at most 200 words) to address the feedback.\nFeedback: ' & $critique & '\n\nPost:\n' & $draft & '\n\nReturn only the rewritten post.' %}"
+                inferenceConfig:
+                  maxTokens: 600
+                  temperature: 0.4
+            Assign:
+              draft: "{% $states.result.Body.output.message.content[0].text %}"
+              revisions: "{% $revisions + 1 %}"
+            Retry:
+              - ErrorEquals: [States.ALL]
+                IntervalSeconds: 2
+                BackoffRate: 2
+                MaxAttempts: 2
+                JitterStrategy: FULL
+            Catch:
+              - ErrorEquals: [States.ALL]
+                Next: Done
+            Next: Critique
+
+          Done:
+            Type: Succeed
+            Output:
+              topic: "{% $topic %}"
+              outline: "{% $outline %}"
+              draft: "{% $draft %}"
+              critique: "{% $critique %}"
+              revisions: "{% $revisions %}"
+              usedFallback: "{% $usedFallback %}"
+
+          AllModelsUnavailable:
+            Type: Fail
+            Error: AllModelsUnavailable
+            Cause: Ca model chinh va model du phong deu loi.
+
+Outputs:
+  StateMachineArn:
+    Value: !Ref PromptChain
+  StateMachineName:
+    Value: !GetAtt PromptChain.Name
