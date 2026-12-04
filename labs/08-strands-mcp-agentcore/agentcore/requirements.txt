@@ -1,0 +1,3 @@
+# Chỉ cần cho bước 4 (tuỳ chọn) – chạy/deploy agent lên Amazon Bedrock AgentCore Runtime.
+bedrock-agentcore
+strands-agents
