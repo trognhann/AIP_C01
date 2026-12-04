@@ -1,0 +1,7 @@
+# Cài một lần cho mọi lab (Python ≥ 3.10):
+#   python3 -m venv .venv && source .venv/bin/activate
+#   pip install -r labs/requirements.txt
+boto3>=1.40          # cần bản mới cho S3 Vectors, AgentCore
+jsonschema>=4.0      # validate output có cấu trúc (lab 04)
+strands-agents>=1.0  # lab 08
+mcp>=1.23            # lab 08 (strands-agents tự giới hạn phiên bản tương thích)
