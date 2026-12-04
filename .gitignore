@@ -8,3 +8,6 @@ labs/**/.state.json
 labs/**/out/
 labs/**/.aws-sam/
 labs/**/.bedrock_agentcore.yaml
+
+# Tài liệu khoá học có bản quyền (Sundog Software) — chỉ dùng cá nhân, không commit
+materials/
