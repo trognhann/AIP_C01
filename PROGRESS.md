@@ -111,3 +111,4 @@
 ## Nhật ký học
 | Ngày | Nội dung | Thời gian | Ghi chú |
 |---|---|---|---|
+| 2026-12-07 | Section 1 – Bài 2: Course Overview + tạo notes/s01-introduction.md | ~10m | Đang đăng ký lại tài khoản AWS; còn nốt Section 1 & billing alarm |
